@@ -1,0 +1,98 @@
+name: emergency-change
+
+# IS-12: a change merged to master without an approving review from someone other than its author is an emergency change.
+# This records it as a task in ClickUp (Request Type: Emergency Change) for the after-the-fact review within 2 working
+# days. The task starts in "needs review", assigned to the author (or, for a bot, whoever merged).
+# Needs the CLICKUP_API_TOKEN secret (organisation or repository).
+on:
+  pull_request:
+    types: [closed]
+    branches: [master]
+
+permissions:
+  pull-requests: read
+
+jobs:
+  record:
+    if: github.event.pull_request.merged == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Record a merge without approval as an Emergency Change task
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CLICKUP_API_TOKEN: ${{ secrets.CLICKUP_API_TOKEN }}
+          CLICKUP_LIST_ID: "180466777"
+          REQUEST_TYPE_FIELD: "52f6f31f-1342-4c58-8974-dc3799b099c5"
+          EMERGENCY_CHANGE_OPTION: "d4d12fd9-d4c2-4bf0-9957-2ad0f5d25da3"
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          AUTHOR: ${{ github.event.pull_request.user.login }}
+          MERGED_BY: ${{ github.event.pull_request.merged_by.login }}
+          MERGED_AT: ${{ github.event.pull_request.merged_at }}
+          MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
+        run: |
+          # Each reviewer's latest review counts; an approval by the author does not.
+          approvers=$(gh api "repos/$REPO/pulls/$PR/reviews" --paginate \
+            | jq -rs --arg author "$AUTHOR" \
+              'add | group_by(.user.login)[] | last | select(.state == "APPROVED" and .user.login != $author) | .user.login')
+          if [ -n "$approvers" ]; then
+            echo "Approved by: $approvers"
+            exit 0
+          fi
+          if [ -z "$CLICKUP_API_TOKEN" ]; then
+            echo "::error::Merged without approval, and CLICKUP_API_TOKEN is not set: record the Emergency Change task by hand."
+            exit 1
+          fi
+          python3 - <<'PY' > task.json
+          import datetime, json, os
+          day = datetime.datetime.now(datetime.timezone.utc)
+          added = 0
+          while added < 2:
+              day += datetime.timedelta(days=1)
+              if day.weekday() < 5:
+                  added += 1
+          e = os.environ
+          # GitHub login -> ClickUp user ID. A bot or unlisted author falls back to whoever merged (always an owner).
+          clickup_users = {
+              "sphotos": 36594789,
+              "IliasPavlakos": 94533108,
+              "nikostsichlas": 36594812,
+              "kvolou": 36594813,
+              "Nikolaos96": 106720986,
+          }
+          assignee = clickup_users.get(e["AUTHOR"]) or clickup_users.get(e["MERGED_BY"])
+          description = "\n".join([
+              "Merged to master without an approving review from someone other than the author (IS-12, emergency change).",
+              "",
+              f"Repository: {e['REPO']}",
+              f"Pull request: {e['PR_URL']}",
+              f"Title: {e['PR_TITLE']}",
+              f"Author: {e['AUTHOR']}",
+              f"Merged by: {e['MERGED_BY']} at {e['MERGED_AT']}",
+              f"Merge commit: {e['MERGE_SHA']}",
+              "",
+              "To complete within 2 working days:",
+              "- Why it could not wait for a normal review:",
+              "- Who was told at the time:",
+              "- Review after the fact (who, when, result):",
+              "- Follow-up fix, if any:",
+          ])
+          print(json.dumps({
+              "name": f"Emergency change: {e['REPO'].split('/')[1]} #{e['PR']} {e['PR_TITLE']}"[:250],
+              "description": description,
+              "due_date": int(day.timestamp() * 1000),
+              "due_date_time": False,
+              "status": "needs review",
+              "assignees": [assignee] if assignee else [],
+              "custom_fields": [{"id": e["REQUEST_TYPE_FIELD"], "value": e["EMERGENCY_CHANGE_OPTION"]}],
+          }))
+          PY
+          curl -sS --fail-with-body -X POST "https://api.clickup.com/api/v2/list/$CLICKUP_LIST_ID/task" \
+            -H "Authorization: $CLICKUP_API_TOKEN" -H "Content-Type: application/json" \
+            --data @task.json > response.json
+          url=$(jq -r '.url' response.json)
+          echo "Emergency Change task: $url"
+          echo "Merged without approval. Emergency Change task: $url" >> "$GITHUB_STEP_SUMMARY"
